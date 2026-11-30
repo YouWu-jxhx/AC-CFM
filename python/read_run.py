@@ -97,7 +97,7 @@ def read_scenario(folder):
     metadata = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
     if metadata["schema_version"] not in (1, 2):
         raise ValueError("Unsupported result schema")
-    if metadata.get("observations_version", 1) not in (1, 2, 3, 4):
+    if metadata.get("observations_version", 1) not in (1, 2, 3, 4, 5):
         raise ValueError("Unsupported observation revision")
     events = [
         json.loads(line)
@@ -132,7 +132,7 @@ def check_events(metadata, events, data):
                 check_identity(states[n], pre, rows, columns)
             detail = event["detail"]
             # Initial native indices are stored as branches/gens, rather than action row keys.
-            if (event["stage"] in ("action", "action_applied", "before_limit_actions")
+            if (event["stage"] in ("action", "action_applied", "before_limit_actions", "intervention_checkpoint")
                     and f"{kind}_rows" in detail
                     and not np.all(np.isin(ids(detail[f"{kind}_rows"]), rows))):
                 raise ValueError(f"{kind} action row outside island at event {n + 1}")
@@ -359,6 +359,14 @@ def check_outages(metadata, data):
         flagged = np.flatnonzero(np.any(data[f"{kind}_tripped"] != 0, axis=1)) + 1
         explicit = [] if kind == "bus" else np.intersect1d(np.setdiff1d(off, initial), flagged)
         indirect = np.setdiff1d(off, np.union1d(initial, explicit))
+        if kind == "branch" and metadata.get("observations_version", 1) >= 5:
+            order = metadata["scenario"].get("intervention")
+            controlled = ([order["branch_row"]]
+                          if metadata["summary"]["intervention_status"] == "applied" else [])
+            np.testing.assert_array_equal(ids(ledger["controlled_rows"]), controlled)
+            if not np.all(np.isin(controlled, indirect)):
+                raise ValueError("Controlled row is absent from final outages or overlaps a native trip")
+            indirect = np.setdiff1d(indirect, controlled)
         if np.any(after & ~before) or not np.all(np.isin(initial, off)):
             raise ValueError(f"Unexpected {kind} reactivation or initial outage")
         for key, expected in (
@@ -481,7 +489,7 @@ def replay_observations(metadata, events, data, edges, nodes=None):
                 weight = len(ids(detail["gen_rows"])) if research else 1
                 base = len(ids(event["gen_rows"]))
             else:
-                kind = {"XL": "gen", "ULGT": "gen", "OL": "branch"}[action]
+                kind = {"XL": "gen", "ULGT": "gen", "OL": "branch", "INT": "branch"}[action]
                 key = f"{kind}_rows"
                 weight, base = len(ids(detail[key])), len(ids(event[key]))
             expected_edges.setdefault((parent, detail["target"], action), []).append([weight, base, loss])
@@ -549,6 +557,8 @@ def check_status(metadata, events):
 def check_committed_actions(metadata, events, data):
     """Match immediate writes to their later graph records."""
     applied = {"OL": "branch", "OFGS": "gen", "ULGT": "gen", "UFLS": "bus"}
+    if metadata.get("observations_version", 1) >= 5:
+        applied["INT"] = "branch"
     pending = {}
     for index, event in enumerate(events):
         stage, detail = event["stage"], event["detail"]
@@ -576,6 +586,61 @@ def check_committed_actions(metadata, events, data):
                 raise ValueError("Committed trip did not open its devices")
     if pending and metadata["result_available"]:
         raise ValueError("Committed action without a graph record")
+
+
+def check_intervention(metadata, events, data):
+    """Verify the recorded post-protection scheduling boundary and switch."""
+    requested = metadata["scenario"].get("intervention")
+    status = metadata["summary"]["intervention_status"]
+    checkpoints = [i for i, e in enumerate(events) if e["stage"] == "intervention_checkpoint"]
+    openings = [i for i, e in enumerate(events)
+                if e["stage"] == "action_applied" and e["detail"]["type"] == "INT"]
+    expected = "not_requested"
+    if requested:
+        expected = ("invalid_input" if metadata["error_category"] == "input" else
+                    "applied" if openings else "checkpoint_reached" if checkpoints else "not_reached")
+    if status != expected or len(checkpoints) > 1:
+        raise ValueError("Intervention status disagrees with the scheduled checkpoint")
+    if not checkpoints:
+        if openings:
+            raise ValueError("Controlled opening without an online checkpoint")
+        return
+    if not requested or expected == "invalid_input":
+        raise ValueError("An unrequested or invalid intervention reached a checkpoint")
+    index = checkpoints[0]
+    entry = events[index]
+    row = requested["branch_row"]
+    if (index == 0 or events[index - 1]["stage"] != "after_actions"
+            or entry["generation"] != requested["generation"]
+            or not np.array_equal(ids(entry["detail"]["branch_rows"]), [row])
+            or row in ids(metadata["initial"]["branch_rows"])):
+        raise ValueError("Intervention reached an incorrect post-protection checkpoint")
+    related = [index - 1]
+    if requested["mode"] == "open":
+        if openings != [index + 1] or not np.array_equal(ids(events[index + 1]["detail"]["branch_rows"]), [row]):
+            raise ValueError("Expected the target branch to open immediately after the checkpoint")
+        related.extend(openings)
+    elif requested["mode"] != "control" or openings:
+        raise ValueError("Control trial changed branch status")
+    scope = ("generation", "local_depth", "graph_parent", "bus_rows", "branch_rows", "gen_rows")
+    if any(events[i][key] != entry[key] for i in related for key in scope):
+        raise ValueError("Controlled action changed island scope")
+    if metadata["record_states"]:
+        local = ids(entry["branch_rows"])
+        matches = np.flatnonzero(local == row)
+        states = {kind: data[f"state_{kind}"].ravel() for kind in IDENTITY}
+        columns = metadata["columns_1based"]
+        status_col = columns["branch_status"] - 1
+        if len(matches) != 1 or states["branch"][index][matches[0], status_col] != 1:
+            raise ValueError("Intervention target was offline at the checkpoint")
+        for kind, values in states.items():
+            pre = values[index]
+            np.testing.assert_array_equal(pre, values[index - 1])
+            if openings:
+                desired = pre.copy()
+                if kind == "branch":
+                    desired[matches[0], [status_col, *(np.asarray(columns["branch_pq"]) - 1)]] = 0
+                np.testing.assert_array_equal(desired, values[openings[0]])
 
 
 def check_terminal_audit(metadata, data):
@@ -646,6 +711,8 @@ def validate(metadata, events, data, edges, nodes=None):
     if metadata.get("observations_version", 1) >= 4:
         check_committed_actions(metadata, events, data)
         check_terminal_audit(metadata, data)
+    if metadata.get("observations_version", 1) >= 5:
+        check_intervention(metadata, events, data)
     if not metadata["result_available"]:
         return
     for kind, columns in IDENTITY.items():
@@ -777,6 +844,8 @@ def validate_folder(folder, require_plan=False):
             compare_detail(saved["terminal_audit"], metadata["terminal_audit"], "terminal_audit")
     error_category = metadata.get("error_category", "")
     if error_category != "input":
+        if metadata.get("observations_version", 1) >= 5 and metadata["scenario"].get("intervention"):
+            compare_detail(saved["scenario"]["intervention"], metadata["scenario"]["intervention"], "intervention")
         for key in ("bus_numbers", "branch_rows", "gen_rows"):
             np.testing.assert_array_equal(ids(saved["scenario"]["fault"][key]),
                                           ids(metadata["scenario"]["fault"][key]))

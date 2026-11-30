@@ -3,3 +3,4 @@ __pycache__/
 
 # Project-local Python environment
 /.venv/
+/.dynamic-venv/

@@ -23,7 +23,8 @@ try {
     $tests = "addpath('tests'); regression(fullfile('$target','regression')); " +
         "extended(fullfile('$target','extended')); protections; " +
         "recovery(fullfile('$target','recovery')); case_inputs(fullfile('$target','cases')); " +
-        "research_validation(fullfile('$target','research'));"
+        "research_validation(fullfile('$target','research')); " +
+        "controlled_intervention(fullfile('$target','intervention'));"
     & $Matlab -wait -sd $root -logfile (Join-Path $destination 'matlab-validation.log') -batch $tests
     if ($LASTEXITCODE -ne 0) { throw 'MATLAB validation failed.' }
 

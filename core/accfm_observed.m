@@ -674,8 +674,12 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
             network.G.Nodes.Load(findnode(network.G, Gnode_parent)) = sum(network.bus(:, PD));
             
             observe(settings, 'after_actions', network, i, k, Gnode_parent, struct('load_mw', sum(network.bus(:, PD))));
+            intervention_applied = false;
+            if network.success && has_demand(network, settings, PD, QD)
+                [network, Gnode_parent, intervention_applied] = controlled_opening(network, settings, i, k, Gnode_parent);
+            end
             % cascade continues
-            if has_demand(network, settings, PD, QD) && (conditions_changed || ~isempty(exceeded_lines) || ~isempty(exceeded_buses) || ~isempty(exceeded_gens_p) || ~isempty(exceeded_gens_q))
+            if intervention_applied || has_demand(network, settings, PD, QD) && (conditions_changed || ~isempty(exceeded_lines) || ~isempty(exceeded_buses) || ~isempty(exceeded_gens_p) || ~isempty(exceeded_gens_q))
                 % INDUCTION CASE
                 network = apply_recursion(network, settings, i + 1, k + 1, Gnode_parent);
                 
@@ -1097,6 +1101,39 @@ function network = add_reference_bus( network, ignore_type )
     network.bus(inactive, BUS_TYPE) = NONE;
 end
 
+
+function [network, parent, applied] = controlled_opening(network, settings, i, k, parent)
+    applied = false;
+    if ~isfield(settings,'intervention') || settings.intervention.generation ~= i
+        return
+    end
+    define_constants;
+    order = settings.intervention;
+    row = find(network.branch_id==order.branch_row & network.branch(:,BR_STATUS)==1);
+    if isempty(row)
+        return
+    end
+    detail = struct('branch_rows',order.branch_row,'load_after_mw',sum(network.bus(:,PD)));
+    observe(settings,'intervention_checkpoint',network,i,k,parent,detail);
+    if strcmp(order.mode,'control')
+        return
+    end
+    network.branch(row,[BR_STATUS PF QF PT QT]) = 0;
+    detail.type = 'INT';
+    observe(settings,'action_applied',network,i,k,parent,detail);
+
+    node = get_hash();
+    network.G = addnode(network.G,table({node},size(network.bus,1),{''},detail.load_after_mw, ...
+        nnz(network.gen(:,GEN_STATUS)==1),nnz(network.branch(:,BR_STATUS)==1), ...
+        'VariableNames',{'Name','Buses','Type','Load','Generators','Lines'}));
+    observe_node(settings,network,i,k,node,'');
+    network.G = addedge(network.G,table({parent node},{'INT'},1,size(network.branch,1),NaN, ...
+        'VariableNames',{'EndNodes','Type','Weight','Base','LS'}));
+    detail.target = node;
+    observe(settings,'action',network,i,k,parent,detail);
+    parent = node;
+    applied = true;
+end
 
 function enabled = research_rules(settings)
     enabled = isfield(settings,'protection_model') && strcmp(settings.protection_model,'research');
