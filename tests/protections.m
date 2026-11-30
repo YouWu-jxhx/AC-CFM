@@ -6,6 +6,7 @@ function protections()
     real_small_network();
     real_action_cases();
     real_verification_limit();
+    research_boundaries();
     controlled_cases();
     fprintf('ACCFMLAB_PROTECTIONS_PASSED %s\n',environment.matlab);
 end
@@ -397,6 +398,56 @@ function real_verification_limit()
 
     function collect(entry,~)
         journal{end+1} = entry;
+    end
+end
+
+function research_boundaries()
+    [PQ,~,~,~,~,BUS_TYPE,PD,QD,~,~,~,~,~,~,~,~,VMIN] = idx_bus;
+    [~,~,~,QMAX,QMIN,~,~,GEN_STATUS] = idx_gen;
+    settings = get_default_settings();
+    settings.protection_model = 'research';
+    settings.grid_forming = {};
+    settings.mpopt = mpoption(settings.mpopt,'exp.use_legacy_core',1);
+    journal = {};
+    settings.observer = @collect;
+    settings.record_states = false;
+
+    net = fixture();
+    net.gen(2,GEN_STATUS) = 0;
+    net.gen(2,QMIN) = 10;
+    net.bus(2,BUS_TYPE) = PQ;
+    net = runpf(net,settings.mpopt);
+    corrected = accfm_observed(net,struct(),settings);
+    assert(isempty(decision_rows('xl_gen_rows')));
+    assert(corrected.gen(2,GEN_STATUS)==0 && abs(sum(corrected.bus(:,PD))-40)<1e-9);
+
+    net.bus(2,VMIN) = 1.05;
+    settings.uvls_per_step = 0;
+    journal = {};
+    corrected = accfm_observed(net,struct(),settings);
+    assert(isempty(decision_rows('bus_rows')));
+    assert(abs(sum(corrected.bus(:,PD))-40)<1e-9);
+
+    net = fixture();
+    net.bus = net.bus(1,:);
+    net.bus(1,[PD QD]) = [40 10];
+    net.gen = net.gen(1,:);
+    net.gen(1,[QMIN QMAX]) = [12 30];
+    net.branch = zeros(0,17);
+    net.gencost = net.gencost(1,:);
+    journal = {};
+    corrected = accfm_observed(net,struct(),settings);
+    assert(any(cellfun(@(entry) strcmp(entry.stage,'protection_blocked'),journal)));
+    assert(corrected.bus(1,PD)==40 && corrected.bus(1,QD)==10);
+    fprintf('PASS research offline XL, disabled UVLS and finite single-bus XL bounds\n');
+
+    function collect(entry,~)
+        journal{end+1} = entry;
+    end
+
+    function rows = decision_rows(field)
+        index = find(cellfun(@(entry) strcmp(entry.stage,'before_limit_actions'),journal),1);
+        rows = journal{index}.detail.(field);
     end
 end
 

@@ -71,6 +71,10 @@ def verify_integrity(folder, require_plan=False):
             for field in ("uvls_per_step", "uvls_max_steps"):
                 if plan["settings"][field] != metadata[field]:
                     raise ValueError(f"Scenario {field} disagrees with the frozen plan")
+        if metadata.get("observations_version", 1) >= 4 and (
+            plan["settings"]["protection_model"] != metadata["protection_model"]
+        ):
+            raise ValueError("Scenario protection model disagrees with the frozen plan")
 
 
 def ids(value):
@@ -93,7 +97,7 @@ def read_scenario(folder):
     metadata = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
     if metadata["schema_version"] not in (1, 2):
         raise ValueError("Unsupported result schema")
-    if metadata.get("observations_version", 1) not in (1, 2, 3):
+    if metadata.get("observations_version", 1) not in (1, 2, 3, 4):
         raise ValueError("Unsupported observation revision")
     events = [
         json.loads(line)
@@ -128,7 +132,7 @@ def check_events(metadata, events, data):
                 check_identity(states[n], pre, rows, columns)
             detail = event["detail"]
             # Initial native indices are stored as branches/gens, rather than action row keys.
-            if (event["stage"] in ("action", "before_limit_actions")
+            if (event["stage"] in ("action", "action_applied", "before_limit_actions")
                     and f"{kind}_rows" in detail
                     and not np.all(np.isin(ids(detail[f"{kind}_rows"]), rows))):
                 raise ValueError(f"{kind} action row outside island at event {n + 1}")
@@ -401,6 +405,8 @@ def replay_observations(metadata, events, data, edges, nodes=None):
         raise ValueError("Invalid UVLS settings")
     uvls = np.zeros_like(data["bus_uvls"]) if terminal else None
     ufls = np.zeros_like(data["bus_ufls"]) if terminal else None
+    research = metadata.get("protection_model") == "research"
+    steps_by_bus = np.zeros(len(uvls), dtype=int) if research and terminal else None
     expected_nodes = {}
     expected_edges = {}
     vc_fraction = 0.0
@@ -457,11 +463,13 @@ def replay_observations(metadata, events, data, edges, nodes=None):
                 if not np.all(np.isin(stepped, rows)):
                     raise ValueError("UVLS step rows fall outside the action")
                 dropped = np.setdiff1d(rows, stepped)
-                steps = np.count_nonzero(uvls, axis=1)
+                steps = steps_by_bus if research else np.count_nonzero(uvls, axis=1)
                 if np.any(steps[stepped] >= maximum) or np.any(steps[dropped] < maximum):
                     raise ValueError("UVLS write disagrees with preceding nonzero history")
                 uvls[stepped, generation - 1] = step / (1 - step * steps[stepped])
                 uvls[dropped, generation - 1] = 1
+                if research:
+                    steps_by_bus[stepped] += 1
                 weight, base = len(rows), len(ids(event["bus_rows"]))
                 loss = detail["load_before_mw"] - detail["load_after_mw"]
             elif action in ("VC", "OPF"):
@@ -470,7 +478,8 @@ def replay_observations(metadata, events, data, edges, nodes=None):
             elif action == "SH":
                 weight = base = len(ids(detail["bus_rows"]))
             elif action == "OFGS":
-                weight, base = 1, len(ids(event["gen_rows"]))  # scalar length(gens_to_shed)
+                weight = len(ids(detail["gen_rows"])) if research else 1
+                base = len(ids(event["gen_rows"]))
             else:
                 kind = {"XL": "gen", "ULGT": "gen", "OL": "branch"}[action]
                 key = f"{kind}_rows"
@@ -537,6 +546,92 @@ def check_status(metadata, events):
         raise ValueError("Solver exception outcome is missing the corresponding call failure")
 
 
+def check_committed_actions(metadata, events, data):
+    """Match immediate writes to their later graph records."""
+    applied = {"OL": "branch", "OFGS": "gen", "ULGT": "gen", "UFLS": "bus"}
+    pending = {}
+    for index, event in enumerate(events):
+        stage, detail = event["stage"], event["detail"]
+        kind = applied.get(detail.get("type"))
+        if stage not in ("action_applied", "action") or kind is None:
+            if stage == "action_applied":
+                raise ValueError("Unsupported committed action")
+            continue
+        scope = (event["generation"], event["local_depth"], event["graph_parent"], detail["type"])
+        field = f"{kind}_rows"
+        rows = ids(detail[field])
+        if stage == "action":
+            if scope not in pending or not np.array_equal(rows, pending.pop(scope)):
+                raise ValueError("Graph action has no matching committed write")
+            continue
+        if scope in pending:
+            raise ValueError("Duplicate committed action")
+        pending[scope] = rows
+        if metadata["record_states"] and kind in ("gen", "branch"):
+            local = ids(event[field])
+            status = metadata["columns_1based"][f"{kind}_status"] - 1
+            assert np.all(np.isin(rows, local))
+            state = data[f"state_{kind}"].flat[index]
+            if np.any(state[np.isin(local, rows), status] != 0):
+                raise ValueError("Committed trip did not open its devices")
+    if pending and metadata["result_available"]:
+        raise ValueError("Committed action without a graph record")
+
+
+def check_terminal_audit(metadata, data):
+    audit = metadata["terminal_audit"]
+    terminal_status = metadata["summary"]["terminal_status"]
+    if not metadata["result_available"]:
+        if audit != [] or terminal_status != "unavailable":
+            raise ValueError("A missing terminal result has an electrical audit")
+        return
+    if terminal_status != audit["status"]:
+        raise ValueError("Terminal audit and summary status disagree")
+    columns = metadata["columns_1based"]
+    active = data["bus"][data["bus"][:, columns["bus_type"] - 1] != 4]
+    bus_numbers = set(ids(active[:, columns["bus_number"] - 1]))
+    if audit["energized_buses"] != len(bus_numbers):
+        raise ValueError("Terminal audit has incorrect in-service bus count")
+    if not audit["topology_ok"]:
+        if audit["status"] != "infeasible" or audit["island_count"] or audit["islands"]:
+            raise ValueError("Invalid terminal topology classification")
+        return
+    if not bus_numbers:
+        if audit["status"] != "deenergized" or audit["island_count"] or audit["islands"]:
+            raise ValueError("Invalid deenergized terminal classification")
+        return
+    islands = audit["islands"] if isinstance(audit["islands"], list) else [audit["islands"]]
+    if len(islands) != audit["island_count"]:
+        raise ValueError("Invalid terminal island count")
+    seen = set()
+    checks = {"balance_residual_pu": 1e-6, "branch_flow_error_mva": 1e-3,
+              "voltage_excess_pu": 1e-5, "generator_p_excess_mw": 1e-3,
+              "generator_q_excess_mvar": 1e-3, "thermal_excess_mva": 1e-3,
+              "angle_excess_deg": 1e-4}
+    outcomes = set()
+    for island in islands:
+        rows = ids(island["bus_numbers"])
+        if not len(rows) or len(rows) != len(set(rows)) or seen.intersection(rows):
+            raise ValueError("Invalid terminal island membership")
+        seen.update(rows)
+        outcomes.add(island["status"])
+        mask = np.isin(active[:, columns["bus_number"] - 1], rows)
+        refs = np.count_nonzero(active[mask, columns["bus_type"] - 1] == 3)
+        if island["reference_count"] != refs:
+            raise ValueError("Incorrect terminal island reference count")
+        values = [(island[key], limit) for key, limit in checks.items()]
+        fails = refs != 1 or any(value is not None and value > limit for value, limit in values)
+        if island["status"] not in {"unassessed", "feasible", "infeasible"} or (
+            island["status"] == "feasible"
+            and (fails or any(value is None for value, _ in values))
+        ) or (island["status"] == "infeasible" and not fails):
+            raise ValueError("Invalid terminal island decision")
+    status = ("infeasible" if "infeasible" in outcomes
+              else "feasible" if outcomes == {"feasible"} else "unassessed")
+    if seen != bus_numbers or status != audit["status"]:
+        raise ValueError("Terminal audit disagrees with active inventory or island decisions")
+
+
 def validate(metadata, events, data, edges, nodes=None):
     check_events(metadata, events, data)
     extended = metadata.get("observations_version", 1) >= 2
@@ -548,6 +643,9 @@ def validate(metadata, events, data, edges, nodes=None):
         replay_observations(metadata, events, data, edges, nodes)
         if not metadata["result_available"] and (edges or nodes):
             raise ValueError("A scenario without a result must not export a graph")
+    if metadata.get("observations_version", 1) >= 4:
+        check_committed_actions(metadata, events, data)
+        check_terminal_audit(metadata, data)
     if not metadata["result_available"]:
         return
     for kind, columns in IDENTITY.items():
@@ -579,6 +677,12 @@ def compare_detail(saved, json_detail, field):
             raise ValueError(f"Structure differs between record.mat and JSON in {field}")
         for key, value in json_detail.items():
             compare_detail(saved[key], value, f"{field}.{key}")
+    elif isinstance(json_detail, list) and json_detail and isinstance(json_detail[0], dict):
+        entries = mat_cells(saved)
+        if len(entries) != len(json_detail):
+            raise ValueError(f"Structure array differs between record.mat and JSON in {field}")
+        for index, (source, target) in enumerate(zip(entries, json_detail)):
+            compare_detail(source, target, f"{field}[{index}]")
     elif isinstance(json_detail, str):
         if json_detail == "" and np.asarray(saved).size == 0:
             return
@@ -669,6 +773,8 @@ def validate_folder(folder, require_plan=False):
         compare_detail(saved["error_category"], metadata["error_category"], "error_category")
         if has_result:
             compare_detail(saved["ledger"], metadata["ledger"], "ledger")
+        if metadata.get("observations_version", 1) >= 4:
+            compare_detail(saved["terminal_audit"], metadata["terminal_audit"], "terminal_audit")
     error_category = metadata.get("error_category", "")
     if error_category != "input":
         for key in ("bus_numbers", "branch_rows", "gen_rows"):

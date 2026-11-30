@@ -1,5 +1,11 @@
 # AC-CFM 源码变更记录
 
+## 观测修订 4 与研究保护规则
+
+生成器 3.0 保留上游源码文件。`protection_model='upstream'` 使用原版的电气更新规则。默认 `research` 使用在役设备筛选、按可调余量保持目标有功的夹限修正、限制在物理范围内的减载和单独的 UVLS 步数。研究规则用实际代数限制递归。电气终态审查另行保存，`completed_model` 仍报告模型结束。
+
+`action_applied` 在指定设备停运或负荷写入时采样。保留随后生成的原生图及图动作，用于追溯和跨版本阅读。
+
 ## 观察接口 v1
 
 上游版本固定为 `48eebaa19b96b00ee40d7a86f5c1132be74efd8b`。原件在 `vendor/AC-CFM/accfm.m`，Windows 原文件 SHA-256 为 `316e37e2fb8745e6a734ce65cfb8118eee88cac1a3bf09a5b540546321075a7e`。

@@ -1,6 +1,7 @@
 function extended(output)
 % Exercise the exposed reusable configuration paths on the pinned 118 case.
     define = accfmlab.config();
+    define.protection_model = 'upstream';
     a95 = define;
     a95.load_scale = 0.95;
     a105 = define;

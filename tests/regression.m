@@ -5,6 +5,7 @@ function output = regression(output)
     end
     assert(~isfolder(output),'ACCFMLab:TestOutput','Choose a new directory for regression output.');
     cfg = accfmlab.config();
+    cfg.protection_model = 'upstream';
     cfg.output_dir = fullfile(output,'plain');
     faults = [accfmlab.fault(),accfmlab.fault(1),accfmlab.fault(9),accfmlab.fault([1 9])];
     manifest = accfmlab.scenarios(faults,cfg.seed);

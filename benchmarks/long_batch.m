@@ -7,6 +7,7 @@ function long_batch(root, group, mode)
     end
     scales = [1.00 0.95 1.05 1.025];
     cfg = accfmlab.config();
+    cfg.protection_model = 'upstream';
     cfg.load_scale = scales(group);
     cfg.record_states = group==4 || strcmp(mode,'pilot-traced');
     name = sprintf('group-%d',group);
