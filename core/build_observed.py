@@ -1,4 +1,4 @@
-"""Generate or check the read-only observational copy of pinned AC-CFM."""
+"""Generate the instrumented AC-CFM core and its versioned protection rules."""
 
 import argparse
 import hashlib
@@ -150,12 +150,150 @@ def build_source(source):
         raise ValueError(f"Unexpected instrumentation counts: {pf_calls} PF calls, {node_calls} nodes, {seen_actions}")
     source = "\n".join(output) + "\n"
 
+    # Record the write before any diagram bookkeeping or secondary PF.
+    # The later action entry still describes the native graph edge.
+    for action, write, indent in (
+        ("UFLS", "network.bus_ufls(:, i) = 1 - ls_factor;", 24),
+        ("OFGS", "network.gen_tripped(ind(1:gens_to_shed), i) = 1;", 24),
+        ("ULGT", "network.gen_tripped(exceeded_gens_p, i) = 1;", 20),
+        ("OL", "network.branch_tripped(exceeded_lines, i) = 1;", 20),
+    ):
+        after(write, " " * indent + observe(
+            "action_applied", detail=(f"struct('type', '{action}', {details[action]}, "
+                                      "'load_after_mw', sum(network.bus(:, PD)))")))
+
+    # Keep the physical upstream path explicitly selectable for published baselines.
+    after("    network.load = zeros(settings.max_recursion_depth, 1);",
+          "    network.uvls_steps = zeros(size(network.bus, 1), 1);")
+    replace("'bus_ufls'};", "'bus_ufls', 'uvls_steps'};")
+    after("            network.bus_ufls(ismember(network.bus_id, island.bus_id), :) = island.bus_ufls;",
+          "            network.uvls_steps(ismember(network.bus_id, island.bus_id)) = island.uvls_steps;")
+    replace("    if i + k > settings.max_recursion_depth",
+            "    if i > settings.max_recursion_depth || (~research_rules(settings) && i+k > settings.max_recursion_depth)")
+    first = source.index("    result_cascade.ls_total =")
+    last = source.index("    result_cascade.elapsed =", first)
+    shares = source[first:last].rstrip()
+    replace(shares, """    if research_rules(settings) && load_initial == 0
+        result_cascade.ls_total = 0;
+        result_cascade.ls_ufls = 0;
+        result_cascade.ls_uvls = 0;
+        result_cascade.ls_vcls = 0;
+        result_cascade.ls_opf = 0;
+        result_cascade.ls_tripped = 0;
+    else
+""" + "\n".join("    " + line for line in shares.splitlines()) + "\n    end")
+    replace("|| sum(network.bus(:, PD)) == 0",
+            "|| ~has_demand(network, settings, PD, QD)")
+    replace("            if sum(network.bus(:, PD)) > 0 && (conditions_changed",
+            "            if has_demand(network, settings, PD, QD) && (conditions_changed")
+    replace("'load_mw', sum(network.bus(:, PD)), 'no_active_capacity'",
+            "'load_mw', sum(network.bus(:, PD)), 'no_demand', ~has_demand(network, settings, PD, QD), 'no_active_capacity'")
+
+    # Research UFLS uses the measured island losses as a lower bound on consumption.
+    before("                        ufls_bus_rows = network.bus_id",
+           """                        if research_rules(settings)
+                            ls_factor = max(0, min(1, sum_gtarget / max(sum_g, (1 + settings.P_overhead) * sum_d)));
+                        end
+                        if ~research_rules(settings) || ls_factor < 1""")
+    start = source.index("                        ufls_bus_rows = network.bus_id")
+    end = source.index("                        Gnode_parent = Gnode_name;", start) + len("                        Gnode_parent = Gnode_name;")
+    body = source[start:end]
+    replace(body, "\n".join("    " + line if line.strip() else line for line in body.splitlines()) +
+            "\n                        end")
+    replace("                        [~, ind] = sort(network.gen(:, PMAX) ./ network.gen(:, GEN_STATUS));",
+            """                        if research_rules(settings)
+                            [~, ranks] = sort(network.gen(gens, PMAX));
+                            ind = gens(ranks);
+                        else
+                            [~, ind] = sort(network.gen(:, PMAX) ./ network.gen(:, GEN_STATUS));
+                        end""")
+    before("                        network.G = addedge(network.G, table({Gnode_parent Gnode_name}, {'OFGS'}",
+           """                        ofgs_weight = length(gens_to_shed);
+                        if research_rules(settings)
+                            ofgs_weight = gens_to_shed;
+                        end""")
+    replace("{'OFGS'}, length(gens_to_shed),", "{'OFGS'}, ofgs_weight,")
+
+    before("                observe(settings, 'before_limit_actions'",
+           """                if research_rules(settings)
+                    exceeded_lines = exceeded_lines(network.branch(exceeded_lines, BR_STATUS) == 1);
+                    exceeded_gens_q = intersect(exceeded_gens_q, gens);
+                    if settings.uvls_per_step == 0 || settings.uvls_max_steps == 0
+                        exceeded_buses = [];
+                    end
+                    if ~isempty(exceeded_gens_q) && size(network.bus, 1) == 1
+                        q_total = sum(network.gen(gens,QG));
+                        q_limited = min(max(q_total,sum(network.gen(gens,QMIN))),sum(network.gen(gens,QMAX)));
+                        q_load = network.bus(1,QD);
+                        xl_retained = 1;
+                        if q_load ~= 0
+                            xl_retained = max(0,min(1,1 + (q_limited-q_total)/q_load));
+                        end
+                        if xl_retained >= 1
+                            observe(settings, 'protection_blocked', network, i, k, Gnode_parent, ...
+                                struct('type','XL','reason','no_reactive_load_reduction', ...
+                                'gen_rows',network.gen_id(exceeded_gens_q)));
+                            exceeded_gens_q = [];
+                        end
+                    end
+                end""")
+    start = source.index("                        ls_factor = sum(network.gen(gens, QMAX))")
+    end = source.index("                        network.bus(:, [PD QD]) = ls_factor", start)
+    body = source[start:end].rstrip()
+    replace(body, """                        if research_rules(settings)
+                            ls_factor = xl_retained;
+                        else
+""" + "\n".join("    " + line if line.strip() else line for line in body.splitlines()) +
+            "\n                        end")
+    after("                    uvls_steps_applied = sum(network.bus_uvls ~= 0, 2);",
+          """                    if research_rules(settings)
+                        uvls_steps_applied = network.uvls_steps;
+                    end""")
+    before("                    % trip buses with exceeded uvls steps",
+           """                    step_counts = sum(network.bus_uvls ~= 0, 2);
+                    if research_rules(settings)
+                        network.uvls_steps(buses_uvls_apply) = network.uvls_steps(buses_uvls_apply) + 1;
+                        step_counts = network.uvls_steps;
+                    end""")
+    replace("setdiff(find(sum(network.bus_uvls ~= 0, 2) >= settings.uvls_max_steps)",
+            "setdiff(find(step_counts >= settings.uvls_max_steps)")
+    after("    slack_gen = get_slack_gen(network);\n    \n    % determine the change in slack generation since previous generation",
+          """    if research_rules(settings)
+        if ~network.success
+            return
+        end
+        swing = network.gen(slack_gen,PG)-network_prev.gen(slack_gen,PG);
+        if abs(swing) >= 1
+            solved = network.gen(gens,PG);
+            scheduled = solved;
+            scheduled(gens==slack_gen) = network_prev.gen(slack_gen,PG);
+            dispatched = accfm_bounded_dispatch(scheduled, network.gen(gens,PMIN), ...
+                network.gen(gens,PMAX), sum(solved));
+            if any(abs(dispatched-solved) > 1e-8)
+                network.gen(gens,PG) = dispatched;
+                network = observed_pf(network, settings, i, k, Gnode_parent, 'ac_pf');
+                network.pf_count = network.pf_count + 1;
+            end
+        end
+        return
+    end""")
+
     replace("results_disp = runopf(network_disp, mpoption(settings.mpopt, 'opf.ac.solver', 'IPOPT'));",
             "results_disp = observed_opf(network_disp, mpoption(settings.mpopt, 'opf.ac.solver', 'IPOPT'), settings, network, i, k, Gnode_parent);")
     replace("results_disp = runopf(network_disp, settings.mpopt);",
             "results_disp = observed_opf(network_disp, settings.mpopt, settings, network, i, k, Gnode_parent);")
 
     source += """
+
+function enabled = research_rules(settings)
+    enabled = isfield(settings,'protection_model') && strcmp(settings.protection_model,'research');
+end
+
+function exists = has_demand(network, settings, pd, qd)
+    exists = sum(network.bus(:,pd)) > 0 || ...
+        (research_rules(settings) && any(network.bus(:,qd) ~= 0));
+end
+
 function result = observed_pf(network, settings, i, k, parent, stage)
     observe(settings, [stage '_input'], network, i, k, parent, struct());
     try

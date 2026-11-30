@@ -20,7 +20,7 @@ def launch(matlab, output, name, expression=None):
     standard = (
         f"fid=fopen(fullfile('{target}','{name}.pid'),'w');"
         "fprintf(fid,'%d',feature('getpid'));fclose(fid);"
-        "cfg=accfmlab.config();"
+        "cfg=accfmlab.config();cfg.protection_model='upstream';"
         f"cfg.output_dir='{target}';"
         "faults=[accfmlab.fault(),accfmlab.fault(9),accfmlab.fault(1)];"
         "accfmlab.batch(cfg,accfmlab.scenarios(faults,cfg.seed));"

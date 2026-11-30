@@ -1,4 +1,8 @@
 function [cfg, settings, environment] = context(cfg)
+    % A saved configuration from before model selection requests the original rules.
+    if isstruct(cfg) && isscalar(cfg) && ~isfield(cfg,'protection_model')
+        cfg.protection_model = 'upstream';
+    end
     fields = fieldnames(accfmlab.config());
     assert(isstruct(cfg) && isscalar(cfg) && isequal(sort(fieldnames(cfg)), sort(fields)), ...
         'ACCFMLab:Config', 'Start with accfmlab.config() and keep its fields.');
@@ -19,5 +23,7 @@ function [cfg, settings, environment] = context(cfg)
     environment = accfmlab.setup(cfg.matpower_root);
     environment.case_sha256 = file_hash(cfg.case_file);
     cfg.matpower_root = environment.matpower_root;
+    cfg.protection_model = validatestring(cfg.protection_model, {'research','upstream'});
     settings = model_settings(cfg.protection);
+    settings.protection_model = cfg.protection_model;
 end

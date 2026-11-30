@@ -54,11 +54,12 @@ function result_cascade = accfm_observed(network, initial_contingency, settings)
     network.bus_ufls = zeros(size(network.bus, 1), settings.max_recursion_depth);
     network.gen_tripped = zeros(size(network.gen, 1), settings.max_recursion_depth);
     network.load = zeros(settings.max_recursion_depth, 1);
+    network.uvls_steps = zeros(size(network.bus, 1), 1);
     network.generation_before = sum(network.gen(:, PG));
     network.pf_count = 0;
     
     % add custom fields to include in MATPOWER case structs
-    settings.custom.bus{1} = {'bus_id', 'bus_tripped', 'bus_uvls', 'bus_ufls'};
+    settings.custom.bus{1} = {'bus_id', 'bus_tripped', 'bus_uvls', 'bus_ufls', 'uvls_steps'};
     settings.custom.gen{1} = {'gen_id', 'gen_tripped'};
     settings.custom.branch{1} = {'branch_id', 'branch_tripped'};
     
@@ -95,12 +96,21 @@ function result_cascade = accfm_observed(network, initial_contingency, settings)
     load_final = sum(result_cascade.bus(:, PD));
     
     % calculate ls
-    result_cascade.ls_total =  (1 - load_final / load_initial);
-    result_cascade.ls_ufls = sum(result_cascade.G.Edges.LS(strcmp(result_cascade.G.Edges.Type, 'UFLS'))) / load_initial;
-    result_cascade.ls_uvls = sum(result_cascade.G.Edges.LS(strcmp(result_cascade.G.Edges.Type, 'UVLS'))) / load_initial;
-    result_cascade.ls_vcls = sum(result_cascade.G.Edges.LS(strcmp(result_cascade.G.Edges.Type, 'VC'))) / load_initial;
-    result_cascade.ls_opf = sum(result_cascade.G.Edges.LS(strcmp(result_cascade.G.Edges.Type, 'OPF'))) / load_initial;
-    result_cascade.ls_tripped = result_cascade.ls_total - result_cascade.ls_ufls - result_cascade.ls_uvls - result_cascade.ls_vcls - result_cascade.ls_opf;
+    if research_rules(settings) && load_initial == 0
+        result_cascade.ls_total = 0;
+        result_cascade.ls_ufls = 0;
+        result_cascade.ls_uvls = 0;
+        result_cascade.ls_vcls = 0;
+        result_cascade.ls_opf = 0;
+        result_cascade.ls_tripped = 0;
+    else
+        result_cascade.ls_total =  (1 - load_final / load_initial);
+        result_cascade.ls_ufls = sum(result_cascade.G.Edges.LS(strcmp(result_cascade.G.Edges.Type, 'UFLS'))) / load_initial;
+        result_cascade.ls_uvls = sum(result_cascade.G.Edges.LS(strcmp(result_cascade.G.Edges.Type, 'UVLS'))) / load_initial;
+        result_cascade.ls_vcls = sum(result_cascade.G.Edges.LS(strcmp(result_cascade.G.Edges.Type, 'VC'))) / load_initial;
+        result_cascade.ls_opf = sum(result_cascade.G.Edges.LS(strcmp(result_cascade.G.Edges.Type, 'OPF'))) / load_initial;
+        result_cascade.ls_tripped = result_cascade.ls_total - result_cascade.ls_ufls - result_cascade.ls_uvls - result_cascade.ls_vcls - result_cascade.ls_opf;
+    end
 
     result_cascade.elapsed = toc(startTime);
     
@@ -139,7 +149,7 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
     
     observe(settings, 'island_enter', network, i, k, Gnode_parent, struct());
     % error if iteration limit reached
-    if i + k > settings.max_recursion_depth
+    if i > settings.max_recursion_depth || (~research_rules(settings) && i+k > settings.max_recursion_depth)
         error('Iteration limit reached');
     end
     
@@ -200,6 +210,7 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
             network.bus_tripped(ismember(network.bus_id, island.bus_id), :) = island.bus_tripped;
             network.bus_uvls(ismember(network.bus_id, island.bus_id), :) = island.bus_uvls;
             network.bus_ufls(ismember(network.bus_id, island.bus_id), :) = island.bus_ufls;
+            network.uvls_steps(ismember(network.bus_id, island.bus_id)) = island.uvls_steps;
             network.gen(ismember(network.gen_id, island.gen_id), :) = island.gen;
             network.gen_tripped(ismember(network.gen_id, island.gen_id), :) = island.gen_tripped;
             network.branch(ismember(network.branch_id, island.branch_id), :) = island.branch;
@@ -223,7 +234,7 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
         % - no active generation available
         % - no grid-forming generation available and this is required
         % - no loads connected
-        if (sum(network.gen(network.gen(:, PMAX) > 0 & network.gen(:, GEN_STATUS) == 1, PMAX)) == 0) || (~isempty(settings.grid_forming) && isfield(network, 'gentype') && ~any(ismember(network.gentype(network.gen(:, GEN_STATUS) == 1), settings.grid_forming))) || sum(network.bus(:, PD)) == 0
+        if (sum(network.gen(network.gen(:, PMAX) > 0 & network.gen(:, GEN_STATUS) == 1, PMAX)) == 0) || (~isempty(settings.grid_forming) && isfield(network, 'gentype') && ~any(ismember(network.gentype(network.gen(:, GEN_STATUS) == 1), settings.grid_forming))) || ~has_demand(network, settings, PD, QD)
 
             network.G.Edges.LS(outedges(network.G, Gnode_parent)) = sum(network.bus(:, PD));
             network.G.Nodes.Type(findnode(network.G, Gnode_parent)) = {'failure'};
@@ -231,7 +242,7 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
             network.G.Nodes.Generators(findnode(network.G, Gnode_parent)) = 0;
             network.G.Nodes.Lines(findnode(network.G, Gnode_parent)) = 0;
             
-            observe(settings, 'island_without_supply', network, i, k, Gnode_parent, struct('load_mw', sum(network.bus(:, PD)), 'no_active_capacity', ~any(network.gen(:, PMAX) > 0 & network.gen(:, GEN_STATUS) == 1), 'no_grid_forming', ~isempty(settings.grid_forming) && isfield(network, 'gentype') && ~any(ismember(network.gentype(network.gen(:, GEN_STATUS) == 1), settings.grid_forming))));
+            observe(settings, 'island_without_supply', network, i, k, Gnode_parent, struct('load_mw', sum(network.bus(:, PD)), 'no_demand', ~has_demand(network, settings, PD, QD), 'no_active_capacity', ~any(network.gen(:, PMAX) > 0 & network.gen(:, GEN_STATUS) == 1), 'no_grid_forming', ~isempty(settings.grid_forming) && isfield(network, 'gentype') && ~any(ismember(network.gentype(network.gen(:, GEN_STATUS) == 1), settings.grid_forming))));
             network = trip_nodes(network, network.bus(:, BUS_I));
             network.bus_tripped(:, i) = 1;
             observe(settings, 'island_deenergized', network, i, k, Gnode_parent, struct());
@@ -347,26 +358,32 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
                             ls_factor = 0;
                         end
                         
-                        ufls_bus_rows = network.bus_id(any(network.bus(:, [PD QD]) ~= 0, 2));
-                        network.bus(:, [PD QD]) = ls_factor * network.bus(:, [PD QD]);
-                        network.bus_ufls(:, i) = 1 - ls_factor;
-                        
-                        network = observed_pf(network, settings, i, k, Gnode_parent, 'ac_pf');
-                        network.pf_count = network.pf_count + 1;
-
-                        conditions_changed = 1;
-
-                        if settings.verbose
-                            fprintf(repmat(' ', 1, i - k))
-                            fprintf(' Demand increased by %.1f%% (limit is %.1f%%) or generation capacity is not met. Perform underfrequency load shedding of %.1f%%.\n', dG / (sum_g - dG) * 100, settings.dP_limit * 100, (1 - ls_factor) * 100);
+                        if research_rules(settings)
+                            ls_factor = max(0, min(1, sum_gtarget / max(sum_g, (1 + settings.P_overhead) * sum_d)));
                         end
+                        if ~research_rules(settings) || ls_factor < 1
+                            ufls_bus_rows = network.bus_id(any(network.bus(:, [PD QD]) ~= 0, 2));
+                            network.bus(:, [PD QD]) = ls_factor * network.bus(:, [PD QD]);
+                            network.bus_ufls(:, i) = 1 - ls_factor;
+                            observe(settings, 'action_applied', network, i, k, Gnode_parent, struct('type', 'UFLS', 'bus_rows', ufls_bus_rows, 'load_before_mw', sum_d, 'fraction', 1-ls_factor, 'load_after_mw', sum(network.bus(:, PD))));
                         
-                        Gnode_name = get_hash();
-                        network.G = addnode(network.G, table({Gnode_name}, size(network.bus, 1), {''}, sum(network.bus(:, PD)), length(find(network.gen(:, GEN_STATUS) == 1)), length(find(network.branch(:, BR_STATUS) == 1)), 'VariableNames', {'Name', 'Buses', 'Type', 'Load', 'Generators', 'Lines'}));
-                        observe_node(settings, network, i, k, Gnode_name, '');
-                        network.G = addedge(network.G, table({Gnode_parent Gnode_name}, {'UFLS'}, (1 - ls_factor), 1, (1 - ls_factor) * sum_d, 'VariableNames', {'EndNodes', 'Type', 'Weight', 'Base', 'LS'}));
-                        observe(settings, 'action', network, i, k, Gnode_parent, struct('type', 'UFLS', 'target', Gnode_name, 'bus_rows', ufls_bus_rows, 'load_before_mw', sum_d, 'fraction', 1-ls_factor, 'load_after_mw', sum(network.bus(:, PD))));
-                        Gnode_parent = Gnode_name;
+                            network = observed_pf(network, settings, i, k, Gnode_parent, 'ac_pf');
+                            network.pf_count = network.pf_count + 1;
+
+                            conditions_changed = 1;
+
+                            if settings.verbose
+                                fprintf(repmat(' ', 1, i - k))
+                                fprintf(' Demand increased by %.1f%% (limit is %.1f%%) or generation capacity is not met. Perform underfrequency load shedding of %.1f%%.\n', dG / (sum_g - dG) * 100, settings.dP_limit * 100, (1 - ls_factor) * 100);
+                            end
+                        
+                            Gnode_name = get_hash();
+                            network.G = addnode(network.G, table({Gnode_name}, size(network.bus, 1), {''}, sum(network.bus(:, PD)), length(find(network.gen(:, GEN_STATUS) == 1)), length(find(network.branch(:, BR_STATUS) == 1)), 'VariableNames', {'Name', 'Buses', 'Type', 'Load', 'Generators', 'Lines'}));
+                            observe_node(settings, network, i, k, Gnode_name, '');
+                            network.G = addedge(network.G, table({Gnode_parent Gnode_name}, {'UFLS'}, (1 - ls_factor), 1, (1 - ls_factor) * sum_d, 'VariableNames', {'EndNodes', 'Type', 'Weight', 'Base', 'LS'}));
+                            observe(settings, 'action', network, i, k, Gnode_parent, struct('type', 'UFLS', 'target', Gnode_name, 'bus_rows', ufls_bus_rows, 'load_before_mw', sum_d, 'fraction', 1-ls_factor, 'load_after_mw', sum(network.bus(:, PD))));
+                            Gnode_parent = Gnode_name;
+                        end
                     end
 
                 % dSlack < 0, demand decreased
@@ -385,7 +402,12 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
                         % apply OFGS
                         
                         % determine what generators to shed
-                        [~, ind] = sort(network.gen(:, PMAX) ./ network.gen(:, GEN_STATUS));
+                        if research_rules(settings)
+                            [~, ranks] = sort(network.gen(gens, PMAX));
+                            ind = gens(ranks);
+                        else
+                            [~, ind] = sort(network.gen(:, PMAX) ./ network.gen(:, GEN_STATUS));
+                        end
                         
                         gens_to_shed = find(cumsum(network.gen(ind, PG)) > -dG, 1) - 1;
                         if gens_to_shed == 0
@@ -396,6 +418,7 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
                         
                         network.gen(ind(1:gens_to_shed), [PG QG GEN_STATUS]) = zeros(gens_to_shed, 3);
                         network.gen_tripped(ind(1:gens_to_shed), i) = 1;
+                        observe(settings, 'action_applied', network, i, k, Gnode_parent, struct('type', 'OFGS', 'gen_rows', network.gen_id(ind(1:gens_to_shed)), 'load_after_mw', sum(network.bus(:, PD))));
                         
                         buses_with_active_generation = unique(network.gen(network.gen(:, GEN_STATUS) == 1, GEN_BUS));
                         pv_buses = network.bus(network.bus(:, BUS_TYPE) == PV, BUS_I);
@@ -418,7 +441,11 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
                         Gnode_name = get_hash();
                         network.G = addnode(network.G, table({Gnode_name}, size(network.bus, 1), {''}, sum(network.bus(:, PD)), length(find(network.gen(:, GEN_STATUS) == 1)), length(find(network.branch(:, BR_STATUS) == 1)), 'VariableNames', {'Name', 'Buses', 'Type', 'Load', 'Generators', 'Lines'}));
                         observe_node(settings, network, i, k, Gnode_name, '');
-                        network.G = addedge(network.G, table({Gnode_parent Gnode_name}, {'OFGS'}, length(gens_to_shed), size(network.gen, 1), NaN, 'VariableNames', {'EndNodes', 'Type', 'Weight', 'Base', 'LS'}));
+                        ofgs_weight = length(gens_to_shed);
+                        if research_rules(settings)
+                            ofgs_weight = gens_to_shed;
+                        end
+                        network.G = addedge(network.G, table({Gnode_parent Gnode_name}, {'OFGS'}, ofgs_weight, size(network.gen, 1), NaN, 'VariableNames', {'EndNodes', 'Type', 'Weight', 'Base', 'LS'}));
                         observe(settings, 'action', network, i, k, Gnode_parent, struct('type', 'OFGS', 'target', Gnode_name, 'gen_rows', network.gen_id(ind(1:gens_to_shed)), 'load_after_mw', sum(network.bus(:, PD))));
                         Gnode_parent = Gnode_name;
                     end
@@ -436,6 +463,28 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
                 exceeded_gens_p = find(round(network.gen(:, PG), 5) < network.gen(:, PMIN) & network.gen(:, GEN_STATUS) == 1);
                 exceeded_gens_q = find(round(network.gen(:, QG) - network.gen(:, QMIN), 5) < -abs(settings.Q_tolerance * network.gen(:, QMIN)) | round(network.gen(:, QG) - network.gen(:, QMAX), 5) > abs(settings.Q_tolerance * network.gen(:, QMAX)));
                 
+                if research_rules(settings)
+                    exceeded_lines = exceeded_lines(network.branch(exceeded_lines, BR_STATUS) == 1);
+                    exceeded_gens_q = intersect(exceeded_gens_q, gens);
+                    if settings.uvls_per_step == 0 || settings.uvls_max_steps == 0
+                        exceeded_buses = [];
+                    end
+                    if ~isempty(exceeded_gens_q) && size(network.bus, 1) == 1
+                        q_total = sum(network.gen(gens,QG));
+                        q_limited = min(max(q_total,sum(network.gen(gens,QMIN))),sum(network.gen(gens,QMAX)));
+                        q_load = network.bus(1,QD);
+                        xl_retained = 1;
+                        if q_load ~= 0
+                            xl_retained = max(0,min(1,1 + (q_limited-q_total)/q_load));
+                        end
+                        if xl_retained >= 1
+                            observe(settings, 'protection_blocked', network, i, k, Gnode_parent, ...
+                                struct('type','XL','reason','no_reactive_load_reduction', ...
+                                'gen_rows',network.gen_id(exceeded_gens_q)));
+                            exceeded_gens_q = [];
+                        end
+                    end
+                end
                 observe(settings, 'before_limit_actions', network, i, k, Gnode_parent, struct('branch_rows', network.branch_id(exceeded_lines), 'bus_rows', network.bus_id(exceeded_buses), 'low_p_gen_rows', network.gen_id(exceeded_gens_p), 'xl_gen_rows', network.gen_id(exceeded_gens_q)));
                 %% O/UXL
                 
@@ -445,10 +494,14 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
                     % O/UXL
                     
                     if size(network.bus, 1) == 1
-                        ls_factor = sum(network.gen(gens, QMAX)) / sum(network.gen(gens, QG));
+                        if research_rules(settings)
+                            ls_factor = xl_retained;
+                        else
+                            ls_factor = sum(network.gen(gens, QMAX)) / sum(network.gen(gens, QG));
                         
-                        if ls_factor < 0
-                            ls_factor = sum(network.gen(gens, QMIN)) / sum(network.gen(gens, QG));
+                            if ls_factor < 0
+                                ls_factor = sum(network.gen(gens, QMIN)) / sum(network.gen(gens, QG));
+                            end
                         end
                         
                         network.bus(:, [PD QD]) = ls_factor * network.bus(:, [PD QD]);
@@ -486,6 +539,7 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
                     network.gen(exceeded_gens_p, [PG QG GEN_STATUS]) = zeros(length(exceeded_gens_p), 3);
                     
                     network.gen_tripped(exceeded_gens_p, i) = 1;
+                    observe(settings, 'action_applied', network, i, k, Gnode_parent, struct('type', 'ULGT', 'gen_rows', network.gen_id(exceeded_gens_p), 'load_after_mw', sum(network.bus(:, PD))));
 
                     buses_with_active_generation = unique(network.gen(network.gen(:, GEN_STATUS) == 1, GEN_BUS));
                     pv_buses = network.bus(network.bus(:, BUS_TYPE) == PV, BUS_I);
@@ -524,6 +578,9 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
 
                     % calculate how often uvls has been applied at each bus
                     uvls_steps_applied = sum(network.bus_uvls ~= 0, 2);
+                    if research_rules(settings)
+                        uvls_steps_applied = network.uvls_steps;
+                    end
 
                     % apply undervoltage load shedding
                     buses_uvls_apply = intersect(exceeded_buses, find(uvls_steps_applied < settings.uvls_max_steps));
@@ -543,8 +600,13 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
                         end
                     end
 
+                    step_counts = sum(network.bus_uvls ~= 0, 2);
+                    if research_rules(settings)
+                        network.uvls_steps(buses_uvls_apply) = network.uvls_steps(buses_uvls_apply) + 1;
+                        step_counts = network.uvls_steps;
+                    end
                     % trip buses with exceeded uvls steps
-                    buses_uvls_exceeded = intersect(exceeded_buses, setdiff(find(sum(network.bus_uvls ~= 0, 2) >= settings.uvls_max_steps), buses_uvls_apply));
+                    buses_uvls_exceeded = intersect(exceeded_buses, setdiff(find(step_counts >= settings.uvls_max_steps), buses_uvls_apply));
 
                     if ~isempty(buses_uvls_exceeded)
                         network.bus(buses_uvls_exceeded, PD) = 0;
@@ -579,6 +641,7 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
                     
                     network.branch(exceeded_lines, BR_STATUS) = 0;
                     network.branch_tripped(exceeded_lines, i) = 1;
+                    observe(settings, 'action_applied', network, i, k, Gnode_parent, struct('type', 'OL', 'branch_rows', network.branch_id(exceeded_lines), 'load_after_mw', sum(network.bus(:, PD))));
 
                     if settings.verbose
                         fprintf(repmat(' ', 1, i - k))
@@ -612,7 +675,7 @@ function network = apply_recursion(network, settings, i, k, Gnode_parent)
             
             observe(settings, 'after_actions', network, i, k, Gnode_parent, struct('load_mw', sum(network.bus(:, PD))));
             % cascade continues
-            if sum(network.bus(:, PD)) > 0 && (conditions_changed || ~isempty(exceeded_lines) || ~isempty(exceeded_buses) || ~isempty(exceeded_gens_p) || ~isempty(exceeded_gens_q))
+            if has_demand(network, settings, PD, QD) && (conditions_changed || ~isempty(exceeded_lines) || ~isempty(exceeded_buses) || ~isempty(exceeded_gens_p) || ~isempty(exceeded_gens_q))
                 % INDUCTION CASE
                 network = apply_recursion(network, settings, i + 1, k + 1, Gnode_parent);
                 
@@ -673,6 +736,25 @@ function network = distribute_slack(network, network_prev, settings, i, k, Gnode
     slack_gen = get_slack_gen(network);
     
     % determine the change in slack generation since previous generation
+    if research_rules(settings)
+        if ~network.success
+            return
+        end
+        swing = network.gen(slack_gen,PG)-network_prev.gen(slack_gen,PG);
+        if abs(swing) >= 1
+            solved = network.gen(gens,PG);
+            scheduled = solved;
+            scheduled(gens==slack_gen) = network_prev.gen(slack_gen,PG);
+            dispatched = accfm_bounded_dispatch(scheduled, network.gen(gens,PMIN), ...
+                network.gen(gens,PMAX), sum(solved));
+            if any(abs(dispatched-solved) > 1e-8)
+                network.gen(gens,PG) = dispatched;
+                network = observed_pf(network, settings, i, k, Gnode_parent, 'ac_pf');
+                network.pf_count = network.pf_count + 1;
+            end
+        end
+        return
+    end
     slack_change = network.gen(slack_gen, PG) - network_prev.gen(slack_gen, PG);
     
     % accept a small change in slack generation without distribution
@@ -1013,6 +1095,16 @@ function network = add_reference_bus( network, ignore_type )
     inactive = network.bus(:, BUS_TYPE) == NONE;
     network.bus(isolated, BUS_TYPE) = REF;
     network.bus(inactive, BUS_TYPE) = NONE;
+end
+
+
+function enabled = research_rules(settings)
+    enabled = isfield(settings,'protection_model') && strcmp(settings.protection_model,'research');
+end
+
+function exists = has_demand(network, settings, pd, qd)
+    exists = sum(network.bus(:,pd)) > 0 || ...
+        (research_rules(settings) && any(network.bus(:,qd) ~= 0));
 end
 
 function result = observed_pf(network, settings, i, k, parent, stage)
