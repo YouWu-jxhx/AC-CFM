@@ -48,6 +48,22 @@ disp(table(control.scenario_id,control.lost_mw,treatment.lost_mw))
 
 同一批次内固定算例、`load_scale`、调度流程和全部保护设置。对比负荷倍率时也用独立输出目录，并先确认两个工况都通过 N-0。中断后使用相同配置、清单、环境和路径重新调用 `batch`。它会检查已有结果并续跑缺失场景。发现损坏时按恢复指南处理。[批次与恢复](batch-and-recovery.md)
 
+## 事故后受控开断
+
+```matlab
+cfg = accfmlab.config();
+cfg.record_states = true;
+cfg.output_dir = fullfile(pwd,'runs','delayed-branch-example');
+manifest = accfmlab.paired_intervention(accfmlab.fault(181),2,1);
+summary = accfmlab.batch(cfg,manifest);
+```
+
+在这个调度中，初始事故是支路原始行 181 跳闸。指定的干预是支路第 2 行在第 1 代本岛保护动作结束后开断。对照试验在同一决策边界记录在线检查点。处理试验在检查点立即开断，下一代重新计算拓扑与潮流。检查点保留动作后状态，若前一阶段已改变网络，快照中的潮流值可能仍来自上一次求解。
+
+用 `intervention_status` 核对两组是否到达指定边界。配对数据需要对照的 `checkpoint_reached` 与处理的 `applied`，并验证同一冻结计划、处理前状态和可用终态。`not_reached` 包括级联提早结案或该代目标不再在役。无初始事故、目标初始停运、初始事故涉及目标以及指定代次达到或超过递归上限均属 `invalid_input`。示例展示调度接口。研究标签还要独立审核两组的电气终态。
+
+代次描述准稳态保护顺序。物理秒使用 [昆杜尔秒级动态基准](dynamic-benchmark.md)。
+
 ## 检查结果与迁移算例
 
 ```powershell

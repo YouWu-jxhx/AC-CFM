@@ -61,3 +61,9 @@ Schema 1 历史目录可只读验证，字段能力取决于当时的输出。Sc
 - `terminal_audit` 按在役岛报告 AC 平衡残差、双端流一致性、参考母线、母线电压、机组 P/Q、支路额定和角差。结果状态为 `feasible`、`infeasible`、`unassessed` 或 `deenergized`。此检查读取已发布矩阵，未额外求解。批次摘要可按 `terminal_status` 筛选。模型结案与电气检查各有状态。
 - `research` 的 OFGS 图权重用实际切机数。`upstream` 保留原版的标量长度定义。`bus_uvls` 保留原生写入矩阵，研究规则的步数由实际 UVLS 步进独立累计。
 - 在研究规则下，合法外部母线事故直接移除全部有功需求时，可得到完整的初始失供账本。原模型份额的分母为零时，该份额按零额外有功失供记账。
+
+## 观测修订 5
+
+- 冻结场景可包含 `intervention`，其中 `branch_row` 是原始支路行，`generation` 是保护代次，`mode` 为 `control` 或 `open`。普通场景保持原清单接口。
+- 两组均在 `after_actions` 后记录 `intervention_checkpoint`。处理组紧接着写入 `action_applied`，图账本用 `INT`。`ledger.branch.controlled_rows` 列出实际开断行。`n_secondary` 含受控开断，`n_ol` 统计原生过负荷保护。
+- `summary.intervention_status` 取 `not_requested`、`not_reached`、`checkpoint_reached`、`applied` 或 `invalid_input`。读取器核对写入顺序、可用的前后快照、图边及终态行号。

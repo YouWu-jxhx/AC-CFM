@@ -15,6 +15,8 @@ function record = simulate(prepared, scenario)
     observerFailure = [];
     s.record_states = prepared.config.record_states;
     s.observer = @collect;
+    interventionStatus = "not_requested";
+    controlledRows = zeros(0,1);
     row = struct('scenario_id',scenario.id,'seed',scenario.seed,'status',"error", ...
         'ls_total',NaN,'lost_mw',NaN,'initial_bus_lost_mw',NaN, ...
         'ls_ufls',NaN,'ls_uvls',NaN,'ls_vcls',NaN,'ls_opf',NaN,'ls_other',NaN, ...
@@ -53,6 +55,15 @@ function record = simulate(prepared, scenario)
             'branch_rows',union(branchRows,find(adjacent & pre.branch(:,BR_STATUS)>0)), ...
             'gen_rows',union(genRows,find(localGen & pre.gen(:,GEN_STATUS)>0)), ...
             'native_branches',branchRows,'native_gens',genRows);
+        if isfield(scenario,'intervention') && ~isempty(scenario.intervention)
+            interventionStatus = "not_reached";
+            action = scenario.intervention;
+            assert(~isempty([branchRows;genRows;busRows]) && action.branch_row<=size(pre.branch,1) && ...
+                pre.branch(action.branch_row,BR_STATUS)==1 && ~ismember(action.branch_row,initial.branch_rows) && ...
+                action.generation<s.max_recursion_depth, 'ACCFMLab:Intervention', ...
+                'An intervention needs an initial fault, a different online branch, and a generation below the recursion limit.');
+            s.intervention = action;
+        end
         originalMW = sum(pre.bus(:,PD));
         modelMW = sum(input.bus(:,PD));
         assert(modelMW>0 || strcmp(s.protection_model,'research'), 'ACCFMLab:ZeroModelLoad', ...
@@ -73,6 +84,10 @@ function record = simulate(prepared, scenario)
         ledger = struct();
         ledger.branch = classify(pre.branch(:,BR_STATUS)>0, r.branch(:,BR_STATUS)>0, ...
             initial.branch_rows, r.branch_tripped, true);
+        assert(all(ismember(controlledRows,ledger.branch.indirect_rows)), ...
+            'ACCFMLab:StatusLedger','A controlled opening must be final and disjoint from native outages.');
+        ledger.branch.controlled_rows = controlledRows;
+        ledger.branch.indirect_rows = setdiff(ledger.branch.indirect_rows,controlledRows);
         ledger.gen = classify(pre.gen(:,GEN_STATUS)>0, r.gen(:,GEN_STATUS)>0, ...
             initial.gen_rows, r.gen_tripped, true);
         ledger.bus = classify(pre.bus(:,BUS_TYPE)~=NONE, r.bus(:,BUS_TYPE)~=NONE, ...
@@ -130,7 +145,7 @@ function record = simulate(prepared, scenario)
             row.status = "iteration_limit";
             errorCategory = 'recursion_limit';
         elseif ismember(err.identifier,{'ACCFMLab:Fault','ACCFMLab:FaultID', ...
-                'ACCFMLab:FaultOffline','ACCFMLab:ZeroModelLoad'})
+                'ACCFMLab:FaultOffline','ACCFMLab:ZeroModelLoad','ACCFMLab:Intervention'})
             errorCategory = 'input';
         elseif is_solver_exception(recorded,err)
             row.status = "solver_error";
@@ -147,6 +162,10 @@ function record = simulate(prepared, scenario)
         end
     end
     row.has_solver_failure = row.has_solver_failure || row.status=="solver_error";
+    if strcmp(errorCategory,'input') && isfield(scenario,'intervention') && ~isempty(scenario.intervention)
+        interventionStatus = "invalid_input";
+    end
+    row.intervention_status = interventionStatus;
     row.elapsed_sec = toc(clock);
     record = struct('summary',row,'scenario',scenario,'initial',initial, ...
         'ledger',ledger,'terminal_audit',terminalAudit,'result',r,'events',{recorded},'states',{states},'failure',failure, ...
@@ -173,6 +192,14 @@ function record = simulate(prepared, scenario)
                 state = rmfield(state,'opf_network');
             end
             recorded{end+1,1} = entry;
+            if strcmp(entry.stage,'intervention_checkpoint')
+                assert(interventionStatus=="not_reached",'ACCFMLab:Intervention','Duplicate intervention checkpoint.');
+                interventionStatus = "checkpoint_reached";
+            elseif strcmp(entry.stage,'action_applied') && strcmp(entry.detail.type,'INT')
+                assert(interventionStatus=="checkpoint_reached",'ACCFMLab:Intervention','Opening has no checkpoint.');
+                interventionStatus = "applied";
+                controlledRows = entry.detail.branch_rows;
+            end
             if s.record_states
                 states{end+1,1} = rmfield(state,{'bus_rows','gen_rows','branch_rows'});
             end

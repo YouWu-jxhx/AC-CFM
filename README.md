@@ -44,6 +44,7 @@ python python/read_run.py --require-plan runs/ieee118-row9/scenario_000001
 - [安装和会话配置](docs/installation.md)、[用户指南](docs/user-guide.md)、[配置参考](docs/configuration.md)
 - [架构](docs/architecture.md)、[数据格式](docs/data-format.md)、[批次与恢复](docs/batch-and-recovery.md)
 - [验证和局限](docs/validation.md)、[实际验证报告](VALIDATION-REPORT.md)、[性能报告](PERFORMANCE-REPORT.md)
+- [事故后受控开断](docs/user-guide.md)、[昆杜尔秒级动态基准](docs/dynamic-benchmark.md)
 - [初始审计](AUDIT.md)、[实施计划](IMPROVEMENT-PLAN.md)、[当前进展](PROGRESS.md)
 - [项目 MIT 许可证](LICENSE)、[第三方许可证](THIRD-PARTY-NOTICES.md)、[引用](CITATION.cff)
 
